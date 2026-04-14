@@ -9,8 +9,9 @@
 3. [postMessage 프로토콜](#3-postmessage-프로토콜)
 4. [React 앱에 추가할 코드](#4-react-앱에-추가할-코드)
 5. [Next.js 챗봇에 추가할 코드](#5-nextjs-챗봇에-추가할-코드)
-6. [순차 모달 소환 구조](#6-순차-모달-소환-구조)
-7. [실제 프로젝트 적용 체크리스트](#7-실제-프로젝트-적용-체크리스트)
+6. [챗봇-모달-챗봇 왕복 구조 (단계별 독립 실행)](#6-챗봇-모달-챗봇-왕복-구조-단계별-독립-실행)
+7. [다중 서버(Docker) 환경 적용 가이드](#7-다중-서버docker-환경-적용-가이드)
+8. [실제 프로젝트 적용 체크리스트](#8-실제-프로젝트-적용-체크리스트)
 
 ---
 
@@ -286,65 +287,278 @@ const handleReactEvent = useCallback((event: ReactAppEvent) => {
 
 ---
 
-## 6. 순차 모달 소환 구조
+## 6. 챗봇-모달-챗봇 왕복 구조 (단계별 독립 실행)
 
-### 전체 흐름 다이어그램
+모달을 하나의 iframe 안에서 연속 실행하는 것이 아니라, **각 단계마다 iframe을 독립적으로 열고 닫으며** 그 사이에 챗봇 대화를 끼워넣는 방식입니다.
+
+### 왜 이 방식인가?
+
+| 방식 | 특징 |
+|------|------|
+| iframe 1개에 모달 N개 연속 | 단순하지만 단계 사이에 챗봇 입력 불가 |
+| **단계별 독립 iframe** | 단계 사이에 사용자 입력 수집 가능, 더 자연스러운 대화 |
+
+### 전체 흐름
 
 ```
-챗봇 대화창                    React 앱 (iframe)
-─────────────────────────────────────────────────
+사용자: [파일 첨부] "처리해줘"
+챗봇:  "파일 받았어요. 1단계 확인 창이 열립니다"
+        ↓ iframe 열림 (1단계)
+        모달 1: 파일 확인
+        사용자: "확인" 클릭
+        ↓ STAGE_1_DONE 전송 → iframe 닫힘
+챗봇:  "어떤 방식으로 처리할까요? ① 자동 ② 수동"
+사용자: "자동으로 해줘"  ← 채팅창에서 직접 타이핑
+챗봇:  "자동으로 진행! 컬럼 확인 창이 열립니다"
+        ↓ iframe 열림 (2단계, '자동' 옵션 전달)
+        모달 2: 컬럼 구조 확인
+        사용자: "확인" 클릭
+        ↓ STAGE_2_DONE { columns } 전송 → iframe 닫힘
+챗봇:  "이 구조로 처리를 시작할까요? (네/아니오)"
+사용자: "네"  ← 채팅창에서 직접 타이핑
+챗봇:  "처리 시작! 완료 후 다운로드해주세요"
+        ↓ iframe 열림 (3단계, columns 전달)
+        모달 3: 처리 완료 + 다운로드
+        ↓ STAGE_3_DONE 전송
+챗봇:  "✅ 완료! 다운로드 후 창을 닫아주세요"
+```
 
-사용자: "처리해줘" + 파일 첨부
-챗봇: "파일 받았어요!"
-         │
-         │ ← iframe 열림
-         │
-         │                  [대기 화면]
-         │                  REACT_APP_READY ──────→ 챗봇이 파일 전달
-         │                       ↓
-         │                  [모달 1 열림] ─────────→ MODAL_1_OPEN
-챗봇: "[1단계] 파일 확인 창이 열렸어요"              ↓
-                              사용자가 "확인" 클릭
-                                   ↓
-                              [분석 중 로딩]
-                                   ↓
-                              [모달 2 열림] ─────────→ MODAL_2_OPEN
-챗봇: "[2단계] 컬럼 분석 완료!"                      ↓
-                              사용자가 "확인" 클릭
-                                   ↓
-                              [처리 중 로딩]
-                                   ↓
-                              [모달 3 열림] ─────────→ MODAL_3_OPEN
-챗봇: "[3단계] 처리 완료! 다운로드하세요"
-         │
-         └ iframe 닫힘
+### 핵심 1: 챗봇의 상태 머신 (flowState)
+
+각 단계 사이에 챗봇이 어떤 상태인지 추적합니다.
+
+```typescript
+// app/page.tsx
+type ChatFlowState =
+  | 'idle'          // 시작 전
+  | 'stage1'        // [iframe 열림] 1단계 실행 중
+  | 'ask_method'    // [챗봇 대기] "어떤 방식으로?" 입력 기다리는 중
+  | 'stage2'        // [iframe 열림] 2단계 실행 중
+  | 'ask_confirm'   // [챗봇 대기] "시작할까요?" 입력 기다리는 중
+  | 'stage3'        // [iframe 열림] 3단계 실행 중
+  | 'done';
+
+const [flowState, setFlowState] = useState<ChatFlowState>('idle');
+const [flowCtx, setFlowCtx] = useState<{
+  file?: File;
+  userChoice?: string;   // ask_method 에서 수집
+  columns?: ColumnMapping; // stage2 완료 후 수집
+}>({});
+```
+
+### 핵심 2: 단계 완료 처리
+
+각 단계가 끝날 때 iframe을 닫고 다음 질문을 던집니다.
+
+```typescript
+function handleStageDone(result: StageDoneResult) {
+
+  if (result.type === 'STAGE_1_DONE') {
+    setFlowState('ask_method');        // iframe 닫힘 (iframeStage → null)
+    addMessage(
+      '어떤 방식으로 처리할까요?\n' +
+      '① 자동 감지\n② 수동 설정\n\n번호 또는 이름을 입력해주세요.'
+    );
+  }
+
+  if (result.type === 'STAGE_2_DONE') {
+    setFlowCtx(prev => ({ ...prev, columns: result.columns }));
+    setFlowState('ask_confirm');       // iframe 닫힘
+    addMessage(`컬럼 확인 완료!\n처리를 시작할까요? (네/아니오)`);
+  }
+
+  if (result.type === 'STAGE_3_DONE') {
+    setFlowState('done');              // iframe 유지 (다운로드 가능)
+    addMessage('✅ 처리 완료! 다운로드 후 창을 닫아주세요.');
+  }
+}
+```
+
+### 핵심 3: 단계 사이 사용자 입력 처리
+
+`handleSend` 안에서 현재 `flowState`에 따라 분기합니다.
+
+```typescript
+function handleSend(text: string, file?: File) {
+
+  // ── 일반 시작 요청
+  if (flowState === 'idle' && file) {
+    setFlowCtx({ file });
+    setFlowState('stage1');   // → iframe 열림
+    addMessage('1단계 창이 열립니다 📂');
+    return;
+  }
+
+  // ── 단계 사이 입력 1: 처리 방식
+  if (flowState === 'ask_method') {
+    const choice = /자동|1/i.test(text) ? '자동 감지' : '수동 설정';
+    setFlowCtx(prev => ({ ...prev, userChoice: choice }));
+    setFlowState('stage2');   // → iframe 열림 (choice 전달됨)
+    addMessage(`"${choice}"으로 진행! 2단계 창이 열립니다 🗂️`);
+    return;
+  }
+
+  // ── 단계 사이 입력 2: 최종 확인
+  if (flowState === 'ask_confirm') {
+    if (/네|응|yes|ok/i.test(text)) {
+      setFlowState('stage3'); // → iframe 열림 (columns 전달됨)
+      addMessage('처리 시작! 3단계 창이 열립니다 ⚙️');
+    } else {
+      setFlowState('idle');
+      addMessage('취소됐습니다. 다시 시작하려면 파일을 첨부해주세요.');
+    }
+    return;
+  }
+}
+```
+
+### 핵심 4: 다음 단계 iframe에 컨텍스트 전달
+
+이전 단계에서 수집한 데이터를 다음 단계 iframe으로 넘깁니다.
+
+```typescript
+// EmbeddedReactModal → React 앱으로 전송
+iframeRef.current.contentWindow.postMessage({
+  type: 'INIT_STAGE',
+  stage: 2,
+  file: flowCtx.file,
+  context: {
+    userChoice: flowCtx.userChoice,  // 1→2단계: 처리 방식
+    columns: flowCtx.columns,        // 2→3단계: 컬럼 구조
+  }
+}, REACT_APP_URL);
+
+// React 앱에서 수신
+if (e.data?.type === 'INIT_STAGE') {
+  const { stage, file, context } = e.data;
+  initForStage(stage, file, context); // 해당 단계에서 바로 시작
+}
 ```
 
 ### 모달이 N개일 때 확장하는 방법
 
 ```typescript
-// React 앱 useExcelFlow.ts - step 타입만 추가
-export type FlowStep =
-  | 'idle'
-  | 'modal1'   // 1단계 모달
-  | 'loading1' // 로딩
-  | 'modal2'   // 2단계 모달
-  | 'loading2' // 로딩
-  | 'modal3'   // N단계 모달
-  | 'done';
+// 1. flowState에 새 상태 추가
+type ChatFlowState = ... | 'ask_extra_input' | 'stage4';
 
-// App.tsx - 해당 step에서 postMessage 추가
-if (step === 'modal3') sendToParent({ type: 'MODAL_3_OPEN', data: ... });
+// 2. STAGE_N_DONE 타입 추가
+type StageDoneResult = ... | { type: 'STAGE_4_DONE'; extraData: ... };
 
-// 챗봇 handleReactEvent - case 추가
-case 'MODAL_3_OPEN':
-  addMessage('...');
-  break;
+// 3. handleStageDone에 케이스 추가
+if (result.type === 'STAGE_3_DONE') {
+  setFlowState('ask_extra_input');
+  addMessage('추가 정보를 입력해주세요: ...');
+}
+
+// 4. handleSend에 분기 추가
+if (flowState === 'ask_extra_input') {
+  setFlowCtx(prev => ({ ...prev, extraData: text }));
+  setFlowState('stage4');
+}
+
+// 5. React 앱 useExcelFlow에 stage 4 추가
+if (stage === 4) { ... }
 ```
 
 ---
 
-## 7. 실제 프로젝트 적용 체크리스트
+## 7. 다중 서버(Docker) 환경 적용 가이드
+
+React, Next.js, FastAPI가 **각각 다른 도커 컨테이너**에 있어도 이 방식은 그대로 작동합니다.
+postMessage는 원래 **다른 출처(cross-origin) 간 통신을 위해** 설계된 API이기 때문입니다.
+
+### 아키텍처
+
+```
+[Docker A]  Next.js 챗봇      https://chatbot.company.com
+               │  iframe 로드
+               ↕  postMessage (브라우저 내부 통신, HTTP 아님)
+[Docker B]  React 앱          https://react.company.com
+               │  API 호출 (기존과 동일)
+               ↕  HTTP
+[Docker C]  FastAPI           https://api.company.com
+```
+
+> **포인트**: postMessage는 서버 간 통신이 아닙니다.
+> 브라우저 탭 안에서 두 창이 직접 대화하는 것이므로 서버 구성과 무관합니다.
+
+### Step 1: React 앱 URL 설정 (`.env` 없이)
+
+`EmbeddedReactModal.tsx` 상단의 URL을 직접 수정합니다.
+
+```typescript
+// 변경 전 (로컬 개발)
+const REACT_APP_URL = process.env.NEXT_PUBLIC_REACT_APP_URL ?? 'http://localhost:3001';
+
+// 변경 후 (운영 배포) — 이 한 줄만 바꾸면 됨
+const REACT_APP_URL = 'https://react.company.com';
+```
+
+### Step 2: React 앱 서버에서 iframe 허용
+
+기본적으로 많은 서버가 보안상 다른 도메인의 iframe 삽입을 차단합니다.
+React 앱이 올라간 **Docker B**의 nginx 설정에서 챗봇 도메인을 허용합니다.
+
+```nginx
+# Docker B: React 앱 nginx.conf
+server {
+    listen 80;
+
+    # 이 헤더 하나로 iframe 허용
+    add_header Content-Security-Policy "frame-ancestors 'self' https://chatbot.company.com";
+
+    # 만약 X-Frame-Options가 설정되어 있다면 제거하거나 아래로 교체
+    # add_header X-Frame-Options "SAMEORIGIN";  ← 이 줄 제거
+}
+```
+
+### Step 3: 운영 환경 보안 강화 (권장)
+
+개발 중 `'*'`로 열어둔 origin을 실제 도메인으로 좁힙니다.
+
+```typescript
+// React 앱 App.tsx - 챗봇 도메인에서 온 메시지만 수신
+function handleMessage(e: MessageEvent) {
+  if (e.origin !== 'https://chatbot.company.com') return; // 추가
+  if (e.data?.type === 'INIT_STAGE') { ... }
+}
+
+// React 앱 App.tsx - 챗봇 도메인으로만 전송
+function sendToParent(data: object) {
+  if (isEmbedded) window.parent.postMessage(data, 'https://chatbot.company.com'); // '*' → 실제 도메인
+}
+
+// 챗봇 EmbeddedReactModal.tsx - React 앱 도메인으로만 전송
+iframeRef.current.contentWindow.postMessage(
+  { type: 'INIT_STAGE', ... },
+  'https://react.company.com' // '*' → 실제 도메인
+);
+```
+
+### FastAPI CORS는 그대로
+
+챗봇 도메인을 FastAPI CORS에 추가할 필요가 없습니다.
+FastAPI는 React 앱과만 통신하고, React 앱의 도메인은 기존과 동일하기 때문입니다.
+
+```python
+# FastAPI main.py — 기존 설정 그대로 유지
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["https://react.company.com"],  # 변경 불필요
+)
+```
+
+### 환경별 URL 정리
+
+| 환경 | React 앱 URL | 챗봇 URL |
+|------|-------------|---------|
+| 로컬 개발 | `http://localhost:3001` | `http://localhost:3000` |
+| 스테이징 | `https://react-staging.company.com` | `https://chat-staging.company.com` |
+| 운영 | `https://react.company.com` | `https://chat.company.com` |
+
+---
+
+## 8. 실제 프로젝트 적용 체크리스트
 
 ### React 앱 서버 설정
 - [ ] `X-Frame-Options` 헤더가 `DENY`로 설정되어 있지 않은지 확인
@@ -354,11 +568,23 @@ case 'MODAL_3_OPEN':
   add_header Content-Security-Policy "frame-ancestors 'self' https://chatbot.company.com";
   ```
 
-### 환경변수
-- [ ] Next.js 챗봇에 `.env.local` 추가
-  ```
-  NEXT_PUBLIC_REACT_APP_URL=https://react-app.company.com
-  ```
+### React 앱 URL 설정 (2가지 방법 중 택 1)
+
+**방법 A: 코드에 직접 하드코딩 (간단)**
+```typescript
+// EmbeddedReactModal.tsx
+const REACT_APP_URL = 'https://react.company.com'; // 직접 수정
+```
+
+**방법 B: 환경변수 사용 (공유 리소스 보호)**
+```bash
+# nextjs-chatbot/.env.local (본인 로컬만 적용)
+NEXT_PUBLIC_REACT_APP_URL=https://react.company.com
+```
+```typescript
+// EmbeddedReactModal.tsx — 코드 수정 불필요
+const REACT_APP_URL = process.env.NEXT_PUBLIC_REACT_APP_URL ?? 'http://localhost:3001';
+```
 
 ### 보안: postMessage origin 검증
 ```typescript
